@@ -1,0 +1,40 @@
+{
+  "name": "tabi-stamp",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "maps": "node scripts/build-maps.mjs",
+    "deploy": "npm run build && firebase deploy",
+    "build:demo": "vite build --config vite.demo.config.ts"
+  },
+  "dependencies": {
+    "firebase": "^13.4.0",
+    "i18n-iso-countries": "^7.14.0",
+    "idb-keyval": "^6.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/d3-geo": "^3.1.1",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/topojson-client": "^3.1.5",
+    "@vitejs/plugin-react": "^6.3.0",
+    "d3-geo": "^3.1.2",
+    "jpn-atlas": "^1.0.2",
+    "oxlint": "^1.94.0",
+    "topojson-client": "^3.1.0",
+    "topojson-simplify": "^3.0.3",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0",
+    "vite-plugin-pwa": "^2.0.0",
+    "vite-plugin-singlefile": "^2.3.4",
+    "world-atlas": "^2.0.2"
+  }
+}

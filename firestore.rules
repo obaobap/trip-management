@@ -1,0 +1,66 @@
+rules_version = '2';
+
+// ふたりの旅スタンプ：旅帳のメンバー（最大2人）だけがデータを読み書きできるルール
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isMember(bookId) {
+      return signedIn()
+        && request.auth.uid in get(/databases/$(database)/documents/tripbooks/$(bookId)).data.memberIds;
+    }
+
+    // ユーザーのプロフィール（表示名・アイコン・所属する旅帳）
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid;
+    }
+
+    // 招待コード（コードを知っている人だけが1件ずつ読める）
+    match /invites/{code} {
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && isMember(request.resource.data.bookId);
+      allow delete: if signedIn() && resource.data.createdBy == request.auth.uid;
+    }
+
+    match /tripbooks/{bookId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.memberIds;
+      allow create: if signedIn() && request.resource.data.memberIds == [request.auth.uid];
+      allow update: if signedIn() && (
+        // メンバーによる名前変更など（メンバー構成は変えられない）
+        (request.auth.uid in resource.data.memberIds
+          && request.resource.data.memberIds == resource.data.memberIds)
+        ||
+        // 有効な招待コードを使った参加（自分を1人追加するだけ・最大2人）
+        (!(request.auth.uid in resource.data.memberIds)
+          && resource.data.memberIds.size() < 2
+          && request.resource.data.memberIds == resource.data.memberIds.concat([request.auth.uid])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'joinCode'])
+          && get(/databases/$(database)/documents/invites/$(request.resource.data.joinCode)).data.bookId == bookId
+          && get(/databases/$(database)/documents/invites/$(request.resource.data.joinCode)).data.expiresAt > request.time.toMillis())
+      );
+
+      match /spots/{spotId} {
+        allow read, write: if isMember(bookId);
+      }
+      match /plans/{planId} {
+        allow read, write: if isMember(bookId);
+      }
+      match /photos/{photoId} {
+        allow read, delete: if isMember(bookId);
+        allow create: if isMember(bookId)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.thumb.size() < 200000;
+      }
+      match /photoData/{photoId} {
+        allow read, delete: if isMember(bookId);
+        allow create: if isMember(bookId)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.data.size() < 1000000;
+      }
+    }
+  }
+}
