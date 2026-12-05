@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>旅のきろく</title>
+  <meta name="theme-color" content="#f6f1e8">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="旅のきろく">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="app-head">
+    <span class="logo">旅のきろく</span>
+    <select id="trip-select" aria-label="旅行を選ぶ"></select>
+  </header>
+
+  <main id="view"></main>
+
+  <div id="map-wrap" hidden>
+    <div id="map"></div>
+    <div id="map-legend" class="map-legend"></div>
+  </div>
+
+  <nav class="tabs" aria-label="メニュー">
+    <button data-view="trip"><span class="ti" aria-hidden="true">🧳</span>旅行</button>
+    <button data-view="map"><span class="ti" aria-hidden="true">🗺️</span>地図</button>
+    <button data-view="search"><span class="ti" aria-hidden="true">🔍</span>検索</button>
+    <button data-view="stamps"><span class="ti" aria-hidden="true">💮</span>スタンプ帳</button>
+  </nav>
+
+  <div id="sheet" class="sheet-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true"><div id="sheet-body"></div></div>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
