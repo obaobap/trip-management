@@ -2,21 +2,28 @@
 // 将来 Firebase に移すときは、このファイルの公開関数を同じ形で差し替える。
 
 const DB_NAME = 'trip-management';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 let dbPromise;
 
 function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (e) => {
       const db = req.result;
-      db.createObjectStore('trips', { keyPath: 'id' });
-      const places = db.createObjectStore('places', { keyPath: 'id' });
-      places.createIndex('tripId', 'tripId');
-      const photos = db.createObjectStore('photos', { keyPath: 'id' });
-      photos.createIndex('placeId', 'placeId');
-      db.createObjectStore('meta', { keyPath: 'key' });
+      if (e.oldVersion < 1) {
+        db.createObjectStore('trips', { keyPath: 'id' });
+        const places = db.createObjectStore('places', { keyPath: 'id' });
+        places.createIndex('tripId', 'tripId');
+        const photos = db.createObjectStore('photos', { keyPath: 'id' });
+        photos.createIndex('placeId', 'placeId');
+        db.createObjectStore('meta', { keyPath: 'key' });
+      }
+      if (e.oldVersion < 2) {
+        // 旅程（時間フロー）の予定
+        const plans = db.createObjectStore('plans', { keyPath: 'id' });
+        plans.createIndex('tripId', 'tripId');
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -71,6 +78,8 @@ export const saveTrip = (trip) => put('trips', { ...trip, updatedAt: Date.now() 
 export async function deleteTrip(tripId) {
   const places = await listPlaces(tripId);
   for (const p of places) await deletePlace(p.id);
+  const plans = await listPlans(tripId);
+  for (const pl of plans) await remove('plans', pl.id);
   await remove('trips', tripId);
 }
 
@@ -85,6 +94,18 @@ export async function deletePlace(placeId) {
   for (const ph of photos) await remove('photos', ph.id);
   await remove('places', placeId);
 }
+
+// ---- 予定（旅程） ----
+// 日付 → 開始時刻 → 作成順に並べる（日付・時刻が空のものは後ろ）
+export async function listPlans(tripId) {
+  const plans = await getAll('plans', 'tripId', tripId);
+  const k = (v) => v || '~';
+  return plans.sort((a, b) => k(a.date).localeCompare(k(b.date))
+    || k(a.start).localeCompare(k(b.start))
+    || (a.createdAt || 0) - (b.createdAt || 0));
+}
+export const savePlan = (plan) => put('plans', { ...plan, updatedAt: Date.now() });
+export const deletePlan = (planId) => remove('plans', planId);
 
 // ---- 写真 ----
 export const listPhotos = async (placeId) =>
@@ -109,21 +130,24 @@ export async function exportAll() {
   const trips = await getAll('trips');
   const places = await getAll('places');
   const photos = await getAll('photos');
+  const plans = await getAll('plans');
   const photoData = [];
   for (const p of photos) {
     photoData.push({ id: p.id, placeId: p.placeId, createdAt: p.createdAt, dataUrl: await blobToDataUrl(p.blob) });
   }
-  return { app: 'trip-management', version: 1, exportedAt: new Date().toISOString(), trips, places, photos: photoData };
+  return { app: 'trip-management', version: 2, exportedAt: new Date().toISOString(), trips, places, plans, photos: photoData };
 }
 
 export async function importAll(data) {
   if (!data || data.app !== 'trip-management') throw new Error('このアプリのバックアップファイルではありません');
   const db = await openDb();
-  const t = db.transaction(['trips', 'places', 'photos'], 'readwrite');
-  ['trips', 'places', 'photos'].forEach((s) => t.objectStore(s).clear());
+  const stores = ['trips', 'places', 'plans', 'photos'];
+  const t = db.transaction(stores, 'readwrite');
+  stores.forEach((s) => t.objectStore(s).clear());
   await txDone(t);
   for (const trip of data.trips || []) await put('trips', trip);
   for (const place of data.places || []) await put('places', place);
+  for (const plan of data.plans || []) await put('plans', plan);
   for (const ph of data.photos || []) {
     const blob = await (await fetch(ph.dataUrl)).blob();
     await put('photos', { id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, blob });

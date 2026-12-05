@@ -1,6 +1,9 @@
 import * as db from './db.js';
 import { seedIfNeeded } from './seed.js';
 import { searchPlaces } from './search.js';
+import { $, esc, toast, openSheet, closeSheet, onSheetCleanup } from './ui.js';
+import { renderPlanView, openPlanEditor, openRatesEditor, plansAsText, baseCurrency } from './plan.js';
+import { openAiSheet } from './ai.js';
 
 const CATEGORIES = {
   sight: { label: '観光地', icon: '🏔️' },
@@ -17,6 +20,8 @@ const state = {
   trips: [],
   tripId: null,
   places: [],
+  plans: [],
+  dayFilter: null, // 旅程タブで表示中の日（null は すべて）
   view: 'trip',
   filter: 'all',
   query: '',
@@ -25,8 +30,6 @@ const state = {
   searchError: '',
 };
 
-const $ = (sel, el = document) => el.querySelector(sel);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const cat = (key) => CATEGORIES[key] || CATEGORIES.other;
 const currentTrip = () => state.trips.find((t) => t.id === state.tripId);
 const today = () => new Date().toISOString().slice(0, 10);
@@ -45,6 +48,8 @@ async function init() {
   state.tripId = state.trips.find((t) => t.id === last)?.id ?? state.trips[0]?.id ?? null;
   await loadPlaces();
 
+  onSheetCleanup(revokePhotoUrls);
+  $('#ai-btn').addEventListener('click', openAi);
   document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
   $('#trip-select').addEventListener('change', onTripSelect);
   $('#view').addEventListener('click', onViewClick);
@@ -60,16 +65,10 @@ async function init() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
+// 今の旅行の場所と予定を読み込む
 async function loadPlaces() {
   state.places = state.tripId ? await db.listPlaces(state.tripId) : [];
-}
-
-function toast(msg) {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { el.hidden = true; }, 2200);
+  state.plans = state.tripId ? await db.listPlans(state.tripId) : [];
 }
 
 // ---------- ヘッダー（旅行の切り替え） ----------
@@ -91,6 +90,7 @@ async function onTripSelect(e) {
 
 async function switchTrip(id) {
   state.tripId = id;
+  state.dayFilter = null;
   mapFitted = false;
   await db.setMeta('currentTripId', id);
   await loadPlaces();
@@ -122,6 +122,7 @@ function show(view) {
 
 function rerender(opts) {
   if (state.view === 'trip') renderTrip();
+  else if (state.view === 'plan') renderPlan();
   else if (state.view === 'map') renderMap(opts);
   else if (state.view === 'search') renderSearch();
   else if (state.view === 'stamps') renderStamps();
@@ -196,6 +197,54 @@ function renderTrip() {
     </section>`;
 
   $('#import-file').addEventListener('change', onImport);
+}
+
+// ---------- 旅程タブ ----------
+function renderPlan() {
+  const t = currentTrip();
+  if (!t) { $('#view').innerHTML = emptyTripHtml(); return; }
+  renderPlanView($('#view'), { trip: t, plans: state.plans, places: state.places, dayFilter: state.dayFilter });
+}
+
+async function reloadAfterPlanChange() {
+  state.trips = await db.listTrips();
+  await loadPlaces();
+  rerender();
+}
+
+function editPlan(planId, preset = {}) {
+  const t = currentTrip();
+  if (!t) { alert('先に旅行を作成してください'); return; }
+  const plan = planId ? state.plans.find((x) => x.id === planId) : null;
+  if (!plan && preset.date === undefined && state.dayFilter != null) preset.date = state.dayFilter;
+  openPlanEditor({ trip: t, plan, places: state.places, preset, onDone: async () => {
+    await reloadAfterPlanChange();
+    if (state.view !== 'plan') show('plan');
+  } });
+}
+
+// ---------- AI ----------
+function openAi() {
+  const t = currentTrip();
+  openAiSheet({ tripId: t?.id || '', tripName: t?.name, getContext: () => tripContextText(t) });
+}
+
+// AI に渡す旅行の情報（長くなりすぎないように切り詰める）
+function tripContextText(t) {
+  if (!t) return '（旅行はまだ登録されていません）';
+  const lines = [
+    `旅行名: ${t.name}`,
+    `日程: ${t.startDate || '未定'} 〜 ${t.endDate || '未定'}`,
+    `合計に使う通貨: ${baseCurrency(t)}`,
+  ];
+  if (t.memo) lines.push(`メモ: ${t.memo}`);
+  const legs = (t.legs || []).filter((l) => !l.reference);
+  if (legs.length) lines.push('移動ルート:', ...legs.map((l) => `- ${l.from} → ${l.to}${l.note ? `（${l.note}）` : ''}`));
+  if (state.places.length) {
+    lines.push('登録している場所:', ...state.places.map((p) => `- ${p.name} [${cat(p.category).label}・${p.status === 'visited' ? '行った' : '行きたい'}]${p.note ? ` ${p.note.slice(0, 60)}` : ''}`));
+  }
+  if (state.plans.length) lines.push('旅程:', plansAsText(t, state.plans, state.places));
+  return lines.join('\n').slice(0, 8000);
 }
 
 // ---------- 旅行の編集 ----------
@@ -312,8 +361,9 @@ async function openPlace(id) {
     <div class="btn-row">
       ${p.lat != null ? `<button class="btn" data-act="place-map">地図で見る</button>
       <a class="btn" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}" target="_blank" rel="noopener">Googleマップ</a>` : ''}
+      <button class="btn" data-act="place-plan">🗓️ 予定に入れる</button>
       <button class="btn danger" data-act="place-delete">削除</button>
-    </div>`, () => { revokePhotoUrls(); rerender(); });
+    </div>`, () => rerender());
 
   const body = $('#sheet-body');
   let noteTimer;
@@ -368,7 +418,10 @@ async function openPlace(id) {
     const img = e.target.closest('[data-photo-view]');
     if (img) { openLightbox(img.src); return; }
     const act = e.target.closest('[data-act]')?.dataset.act;
-    if (act === 'place-map') {
+    if (act === 'place-plan') {
+      closeSheet(false);
+      editPlan(null, { placeId: p.id });
+    } else if (act === 'place-map') {
       closeSheet(false);
       focusOnMap([p.lat, p.lng]);
     } else if (act === 'place-delete') {
@@ -420,51 +473,119 @@ function openLightbox(src) {
   document.body.appendChild(box);
 }
 
-// ---------- シート（下から出るパネル） ----------
-let onSheetClose = null;
-function openSheet(html, onClose) {
-  $('#sheet-body').innerHTML = html;
-  $('#sheet').hidden = false;
-  document.body.classList.add('no-scroll');
-  onSheetClose = onClose || null;
-  $('#sheet-body').querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeSheet()));
-}
-function closeSheet(runCallback = true) {
-  $('#sheet').hidden = true;
-  document.body.classList.remove('no-scroll');
-  const cb = onSheetClose;
-  onSheetClose = null;
-  $('#sheet-body').innerHTML = '';
-  if (cb && runCallback) cb();
-  else revokePhotoUrls();
-}
-
-// ---------- 地図タブ ----------
+// ---------- 地図タブ（MapLibre GL ＋ OpenFreeMap のベクター地図。キー不要・無料） ----------
+// https://openfreemap.org/ 出典表示は地図右下に自動で出る
+const MAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
 let map;
-let layer;
+let mapReady = false;
+let pendingMapOpts = null;
 let mapFitted = false;
+let markers = [];
+let popup = null;
+let legLayerIds = [];
+
+// 地図上のお店・観光地（POI）の種類 → このアプリのカテゴリ
+const POI_CATEGORY = {
+  food: ['restaurant', 'cafe', 'fast_food', 'bar', 'beer', 'ice_cream', 'bakery', 'food_court', 'pub', 'biergarten'],
+  stay: ['lodging', 'campsite', 'hotel', 'hostel', 'alpine_hut'],
+  station: ['railway', 'bus', 'aerialway', 'harbor', 'ferry_terminal', 'airport'],
+  sight: ['attraction', 'museum', 'castle', 'monument', 'viewpoint', 'zoo', 'park', 'art_gallery', 'place_of_worship', 'theatre', 'stadium', 'peak', 'information'],
+  shop: ['shop', 'grocery', 'clothing_store', 'alcohol_shop', 'convenience', 'books', 'gift', 'jewelry', 'chocolate', 'confectionery', 'supermarket', 'mall', 'department_store'],
+};
+function poiCategory(cls, subclass) {
+  for (const [k, list] of Object.entries(POI_CATEGORY)) if (list.includes(subclass) || list.includes(cls)) return k;
+  return 'other';
+}
 
 function ensureMap() {
   if (map) return true;
-  if (!window.L) {
+  if (!window.maplibregl) {
     $('#map').innerHTML = '<p class="map-error">地図を読み込めませんでした。インターネット接続を確認してください。</p>';
     return false;
   }
-  map = L.map('map', { zoomControl: true }).setView([46.8, 8.2], 7);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-  }).addTo(map);
-  layer = L.layerGroup().addTo(map);
-  map.on('click', (e) => showAddPopup(e.latlng.lat, e.latlng.lng));
+  map = new maplibregl.Map({
+    container: 'map',
+    style: MAP_STYLE,
+    center: [8.2, 46.8],
+    zoom: 6.5,
+    attributionControl: { compact: true },
+    // 日本語などの漢字・かなは端末のフォントで描く（文字データのダウンロードが減る）
+    localIdeographFontFamily: '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif',
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+  map.addControl(new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true }, trackUserLocation: true }), 'top-right');
+  map.on('load', () => {
+    showJapaneseNames();
+    mapReady = true;
+    renderMap(pendingMapOpts || {});
+    pendingMapOpts = null;
+  });
+  map.on('click', onMapClick);
+  // 広い範囲を見ているときはピンの名前を隠す（地図の地名と重なって読みにくいため）
+  const toggleLabels = () => $('#map').classList.toggle('far', map.getZoom() < 10);
+  map.on('zoomend', toggleLabels);
+  toggleLabels();
+  map.on('error', (e) => console.warn('map error', e.error || e));
   return true;
+}
+
+// 地名・お店の名前に日本語名があれば「日本語名（改行）現地名」で表示する
+function showJapaneseNames() {
+  for (const layer of map.getStyle().layers) {
+    if (layer.type !== 'symbol') continue;
+    const field = map.getLayoutProperty(layer.id, 'text-field');
+    if (!field || !JSON.stringify(field).includes('name')) continue;
+    const sep = layer['source-layer'] === 'transportation_name' || layer.id.includes('line') ? ' ' : '\n';
+    map.setLayoutProperty(layer.id, 'text-field', [
+      'case',
+      ['all', ['has', 'name:ja'], ['!=', ['get', 'name:ja'], ['get', 'name']]],
+      ['concat', ['get', 'name:ja'], sep, ['get', 'name']],
+      field,
+    ]);
+  }
+}
+
+function closePopup() {
+  popup?.remove();
+  popup = null;
+}
+
+function onMapClick(e) {
+  // 移動ルートの線をタップ → 区間名を表示
+  const box = [[e.point.x - 8, e.point.y - 8], [e.point.x + 8, e.point.y + 8]];
+  const legHit = legLayerIds.length ? map.queryRenderedFeatures(box, { layers: legLayerIds })[0] : null;
+  // 地図に描かれたお店・観光地・地名をタップ → その名前で追加できるようにする
+  const labelLayers = map.getStyle().layers
+    .filter((l) => l.type === 'symbol' && ['poi', 'place', 'aerodrome_label', 'mountain_peak'].includes(l['source-layer']))
+    .map((l) => l.id);
+  const poi = map.queryRenderedFeatures(box, { layers: labelLayers }).find((f) => f.properties.name);
+  if (poi) {
+    const pr = poi.properties;
+    const [lng, lat] = poi.geometry.type === 'Point' ? poi.geometry.coordinates : [e.lngLat.lng, e.lngLat.lat];
+    const local = pr.name;
+    const ja = pr['name:ja'];
+    const category = poi.sourceLayer === 'place' ? 'city' : poiCategory(pr.class, pr.subclass);
+    showAddPopup(lat, lng, {
+      name: ja || local, lat, lng, category, source: 'map',
+      osmId: poi.id != null ? `map/${poi.sourceLayer}/${poi.id}` : '',
+      displayName: [ja && ja !== local ? local : '', pr.subclass || pr.class || ''].filter(Boolean).join(' · '),
+    });
+    return;
+  }
+  if (legHit) {
+    closePopup();
+    popup = new maplibregl.Popup({ closeButton: false }).setLngLat(e.lngLat)
+      .setHTML(`<b>${esc(legHit.properties.label)}</b>`).addTo(map);
+    return;
+  }
+  showAddPopup(e.lngLat.lat, e.lngLat.lng);
 }
 
 function showAddPopup(lat, lng, preset) {
   const el = document.createElement('div');
   el.className = 'popup-add';
   el.innerHTML = preset
-    ? `<b>${esc(preset.name)}</b><p class="small muted">${esc(preset.displayName || '')}</p><button class="btn primary small">行きたい場所に追加</button>`
+    ? `<b>${cat(preset.category).icon} ${esc(preset.name)}</b><p class="small muted">${esc(preset.displayName || '')}</p><button class="btn primary small">行きたい場所に追加</button>`
     : '<p class="small">ここを場所として追加しますか？</p><button class="btn primary small">追加する</button>';
   el.querySelector('button').addEventListener('click', async () => {
     let data = preset;
@@ -475,62 +596,91 @@ function showAddPopup(lat, lng, preset) {
     }
     const p = await addPlace({ ...data, address: data.displayName || '' });
     if (!p) return;
-    map.closePopup();
+    closePopup();
     toast(`「${p.name}」を追加しました`);
     renderMap({ keepView: true });
   });
-  L.popup().setLatLng([lat, lng]).setContent(el).openOn(map);
+  closePopup();
+  popup = new maplibregl.Popup({ maxWidth: '260px' }).setLngLat([lng, lat]).setDOMContent(el).addTo(map);
 }
 
-function pinIcon(p) {
-  return L.divIcon({
-    className: 'pin-wrap',
-    html: `<div class="pin ${p.status}"><span>${cat(p.category).icon}</span></div>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
+function pinElement(p) {
+  const el = document.createElement('button');
+  el.className = 'pin-wrap';
+  el.setAttribute('aria-label', p.name);
+  el.innerHTML = `<div class="pin ${p.status}"><span>${cat(p.category).icon}</span></div><span class="pin-label">${esc(p.name)}</span>`;
+  el.addEventListener('click', (e) => { e.stopPropagation(); openPlace(p.id); });
+  return el;
+}
+
+// 線の点線パターン（"8 6" のような px 指定）を MapLibre 用（線の太さの倍数）に変換
+const dashArray = (dash, width) => (dash ? String(dash).trim().split(/[\s,]+/).map((n) => Math.max(0.1, Number(n) / width)) : null);
+
+function drawLegs(legs) {
+  legLayerIds.forEach((id) => map.getLayer(id) && map.removeLayer(id));
+  if (map.getSource('legs')) map.removeSource('legs');
+  legLayerIds = [];
+  map.addSource('legs', {
+    type: 'geojson',
+    data: {
+      type: 'FeatureCollection',
+      features: legs.map((leg) => ({
+        type: 'Feature',
+        properties: { id: leg.id, label: `${leg.from} → ${leg.to}` },
+        geometry: { type: 'LineString', coordinates: leg.path.map(([lat, lng]) => [lng, lat]) },
+      })),
+    },
+  });
+  // 点線の模様は線ごとに変えられないので、区間ごとにレイヤーを作る
+  legs.forEach((leg, i) => {
+    const width = leg.reference ? 2.5 : 4;
+    const id = `leg-${i}`;
+    const paint = { 'line-color': leg.color, 'line-width': width, 'line-opacity': leg.reference ? 0.6 : 0.95 };
+    const dash = dashArray(leg.dash, width);
+    if (dash) paint['line-dasharray'] = dash;
+    map.addLayer({ id, type: 'line', source: 'legs', filter: ['==', ['get', 'id'], leg.id], layout: { 'line-cap': dash ? 'butt' : 'round', 'line-join': 'round' }, paint });
+    legLayerIds.push(id);
   });
 }
 
 function renderMap(opts = {}) {
   if (!ensureMap()) return;
   const t = currentTrip();
-  layer.clearLayers();
-  const bounds = [];
-  (t?.legs || []).forEach((leg) => {
-    L.polyline(leg.path, { color: leg.color, weight: leg.reference ? 2.5 : 4, opacity: leg.reference ? 0.6 : 0.95, dashArray: leg.dash || null })
-      .bindTooltip(`${leg.from} → ${leg.to}`, { sticky: true })
-      .addTo(layer);
-    if (!leg.reference) bounds.push(...leg.path);
-  });
-  state.places.forEach((p) => {
-    if (p.lat == null) return;
-    L.marker([p.lat, p.lng], { icon: pinIcon(p) })
-      .bindTooltip(esc(p.name), { direction: 'top', offset: [0, -14] })
-      .on('click', (e) => { L.DomEvent.stopPropagation(e); openPlace(p.id); })
-      .addTo(layer);
-    bounds.push([p.lat, p.lng]);
-  });
 
   const legend = $('#map-legend');
-  const legs = (t?.legs || []).filter((l) => !l.reference);
-  legend.innerHTML = `${legs.map((l) => `<div class="lg-row">${legSwatch(l)}<span>${esc(l.from)} → ${esc(l.to)}</span></div>`).join('')}
+  const mainLegs = (t?.legs || []).filter((l) => !l.reference);
+  legend.innerHTML = `${mainLegs.map((l) => `<div class="lg-row">${legSwatch(l)}<span>${esc(l.from)} → ${esc(l.to)}</span></div>`).join('')}
     <div class="lg-row"><span class="dot want"></span><span>行きたい</span><span class="dot visited"></span><span>行った</span></div>
-    <div class="lg-hint">地図をタップすると場所を追加できます</div>`;
+    <div class="lg-hint">お店や地名、地図をタップすると場所を追加できます</div>`;
 
-  requestAnimationFrame(() => {
-    map.invalidateSize();
-    if (opts.temp) {
-      const r = opts.temp;
-      L.circleMarker([r.lat, r.lng], { radius: 10, color: '#b8322a', weight: 3, fillOpacity: 0.2 }).addTo(layer);
-      map.setView([r.lat, r.lng], 14);
-      showAddPopup(r.lat, r.lng, r);
-    } else if (opts.focus) {
-      map.setView(opts.focus, 14);
-    } else if (!opts.keepView && (!mapFitted || opts.refit) && bounds.length) {
-      map.fitBounds(bounds, { padding: [30, 30] });
-      mapFitted = true;
-    }
+  if (!mapReady) { pendingMapOpts = opts; return; }
+  map.resize();
+  closePopup();
+  markers.forEach((m) => m.remove());
+  markers = [];
+
+  const bounds = new maplibregl.LngLatBounds();
+  drawLegs(t?.legs || []);
+  (t?.legs || []).forEach((leg) => { if (!leg.reference) leg.path.forEach(([lat, lng]) => bounds.extend([lng, lat])); });
+  state.places.forEach((p) => {
+    if (p.lat == null) return;
+    markers.push(new maplibregl.Marker({ element: pinElement(p), anchor: 'top', offset: [0, -17] }).setLngLat([p.lng, p.lat]).addTo(map));
+    bounds.extend([p.lng, p.lat]);
   });
+
+  if (opts.temp) {
+    const r = opts.temp;
+    const ring = document.createElement('div');
+    ring.className = 'temp-ring';
+    markers.push(new maplibregl.Marker({ element: ring }).setLngLat([r.lng, r.lat]).addTo(map));
+    map.jumpTo({ center: [r.lng, r.lat], zoom: 14 });
+    showAddPopup(r.lat, r.lng, r);
+  } else if (opts.focus) {
+    map.jumpTo({ center: [opts.focus[1], opts.focus[0]], zoom: 14 });
+  } else if (!opts.keepView && (!mapFitted || opts.refit) && !bounds.isEmpty()) {
+    map.fitBounds(bounds, { padding: 40, maxZoom: 14, animate: false });
+    mapFitted = true;
+  }
 }
 
 function focusOnMap(latlng) {
@@ -613,6 +763,14 @@ function renderStamps() {
 
 // ---------- イベント ----------
 async function onViewClick(e) {
+  const planEl = e.target.closest('[data-plan]');
+  if (planEl) { editPlan(planEl.dataset.plan); return; }
+  const dayEl = e.target.closest('[data-day]');
+  if (dayEl) {
+    state.dayFilter = dayEl.dataset.day === '__all' ? null : dayEl.dataset.day;
+    renderPlan();
+    return;
+  }
   const placeEl = e.target.closest('[data-place]');
   if (placeEl) { openPlace(placeEl.dataset.place); return; }
   const f = e.target.closest('[data-filter]');
@@ -634,8 +792,11 @@ async function onViewClick(e) {
     if (p) { toast(`「${p.name}」を追加しました`); renderSearch(); }
     return;
   }
-  const act = e.target.closest('[data-act]')?.dataset.act;
-  if (act === 'edit-trip') editTrip();
+  const actEl = e.target.closest('[data-act]');
+  const act = actEl?.dataset.act;
+  if (act === 'plan-add') editPlan(null, actEl.dataset.date !== undefined ? { date: actEl.dataset.date } : {});
+  else if (act === 'edit-rates') openRatesEditor({ trip: currentTrip(), plans: state.plans, onDone: reloadAfterPlanChange });
+  else if (act === 'edit-trip') editTrip();
   else if (act === 'new-trip') createTrip();
   else if (act === 'show-map') { mapFitted = false; show('map'); }
   else if (act === 'go-search') show('search');
